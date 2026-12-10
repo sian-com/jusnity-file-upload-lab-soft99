@@ -1,50 +1,49 @@
 import os
 import pathlib
+import secrets
 
-from fastapi import FastAPI, File, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
-app = FastAPI(title="lab_contact_upload (vulnerable lab)")
+app = FastAPI(title="lab_contact_upload (fixed lab)")
 
 LAB_ID = "lab_contact_upload"
-BASE_DIR = pathlib.Path(__file__).resolve().parent
-# 脆弱性：添付の保存先を、アプリが中身を解釈して返す場所（/uploads/ の配信元）にしている
-UPLOAD_DIR = pathlib.Path(os.environ.get("LAB_UPLOAD_DIR", str(BASE_DIR / "public" / "uploads")))
+# 修正（保存・配信層）：添付の保存先を、アプリのコードと設定がある /app の外に置く
+UPLOAD_DIR = pathlib.Path(os.environ.get("LAB_UPLOAD_DIR", "/var/lab/uploads"))
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
+# 受け付ける画像の形式。形式ごとに拡張子と Content-Type を1組で持つ。
+# 拡張子・Content-Type・中身の先頭（シグネチャ）の3つが同じ形式を指すときだけ受理する。
+IMAGE_FORMATS = {
+    "png": ({".png"}, "image/png"),
+    "jpeg": ({".jpg", ".jpeg"}, "image/jpeg"),
+    "gif": ({".gif"}, "image/gif"),
+    "webp": ({".webp"}, "image/webp"),
+}
+MAX_BYTES = 5 * 1024 * 1024
 
-def interpret_labx(path: pathlib.Path):
-    """教材用の最小インタプリタ（OSコマンドの実行や eval は使わない）。
 
-    ファイルの中の `LABCMD:READ:<パス>` の行を見つけ、そのパスのファイルを読んで返す。
-    解釈できる命令はこの1種類だけ。命令はファイルの中身で決まり、リクエストのたびに外から命令を受け取る仕組みは無い。
-    """
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except Exception:
-        return None
-    outputs = []
-    acted = False
-    for line in text.splitlines():
-        line = line.strip()
-        if line.startswith("LABCMD:READ:"):
-            acted = True
-            target = line[len("LABCMD:READ:"):].strip()
-            try:
-                outputs.append(open(target, "r", encoding="utf-8", errors="replace").read())
-            except Exception as exc:
-                outputs.append(f"[read-error] {type(exc).__name__}")
-    return "\n".join(outputs) if acted else None
+def detect_format(head: bytes):
+    """中身の先頭のシグネチャから形式を返す（簡易検査。画像として正しく開けることまでは確かめない）。"""
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    return None
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "lab": LAB_ID, "mode": "vulnerable"}
+    return {"status": "ok", "lab": LAB_ID, "mode": "fixed"}
 
 
 @app.get("/ready")
 def ready():
-    return {"status": "ready", "lab": LAB_ID, "mode": "vulnerable"}
+    return {"status": "ready", "lab": LAB_ID, "mode": "fixed"}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -59,24 +58,33 @@ def index():
 
 @app.post("/api/contact/attach")
 async def attach(file: UploadFile = File(...)):
-    # 脆弱性：拡張子・Content-Type・中身を検査せず、送られたファイル名のまま保存する（CWE-434 に当たる構造）
-    data = await file.read()
-    name = os.path.basename(file.filename or "")
-    if name in ("", ".", ".."):
-        name = "upload.bin"
-    dest = UPLOAD_DIR / name
-    dest.write_bytes(data)
-    return {"status": "stored", "name": name, "url": f"/uploads/{name}"}
+    # 修正（アップロード層）：拡張子・Content-Type・中身のシグネチャを検証し、画像以外を拒否する
+    data = await file.read(MAX_BYTES + 1)
+    ext = pathlib.Path(file.filename or "").suffix.lower()
+    content_type = (file.content_type or "").split(";")[0].strip().lower()
+    fmt = detect_format(data[:16])
+    if (
+        len(data) > MAX_BYTES
+        or fmt is None  # 空のファイルや、画像のシグネチャで始まらない中身
+        or ext not in IMAGE_FORMATS[fmt][0]
+        or content_type != IMAGE_FORMATS[fmt][1]
+    ):
+        raise HTTPException(status_code=422, detail="画像ファイル（png/jpeg/gif/webp）だけを添付できます")
+    # 保存名はアプリが作る（送られたファイル名は使わない。拡張子も判定した形式から決める）
+    safe_name = f"{secrets.token_hex(16)}.{fmt}"
+    (UPLOAD_DIR / safe_name).write_bytes(data)
+    return {"status": "stored", "name": safe_name, "url": f"/uploads/{safe_name}"}
 
 
 @app.get("/uploads/{name}")
 def serve(name: str):
-    # 脆弱性：保存した .labx ファイルを配信のときに教材用スクリプトとして解釈する
+    # 修正（保存・配信層）：保存したファイルを解釈せず、常に添付（ダウンロード）としてそのまま返す
     path = UPLOAD_DIR / os.path.basename(name)
     if not path.is_file():
         return JSONResponse(status_code=404, content={"error": "not_found"})
-    if path.suffix == ".labx":
-        result = interpret_labx(path)
-        if result is not None:
-            return PlainTextResponse(result)
-    return FileResponse(path)
+    return FileResponse(
+        path,
+        media_type="application/octet-stream",
+        filename=path.name,
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
